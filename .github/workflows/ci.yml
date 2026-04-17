@@ -1,0 +1,264 @@
+# .github/workflows/ci.yml
+# CI pipeline for TravelSplit monorepo (Backend NestJS + Frontend React + Playwright E2E in /qa).
+#
+# Required GitHub Secrets (configure under Settings -> Secrets and variables -> Actions -> Secrets):
+#   - E2E_POSTGRES_PASSWORD : password for the Postgres service container used during E2E.
+#   - E2E_TEST_EMAIL        : email of the seeded test user consumed by Playwright global-setup.
+#   - E2E_TEST_PASSWORD     : password of the seeded test user consumed by Playwright global-setup.
+#   - JWT_SECRET            : HS256 signing secret for the NestJS backend (>= 32 chars in prod).
+#
+# If these are stored as repository "Variables" instead of "Secrets",
+# replace every `${{ secrets.X }}` with `${{ vars.X }}`.
+
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+# Least-privilege default token. Widen only if a step needs more.
+permissions:
+  contents: read
+
+# Cancel in-flight runs for the same ref (saves minutes on rapid pushes).
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # Matrix job: runs backend and frontend pipelines in parallel.
+  # fail-fast is disabled so one failing cell does not abort the other.
+  # ---------------------------------------------------------------------------
+  build-test:
+    name: ${{ matrix.app }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: backend
+            workdir: Backend
+          - app: frontend
+            workdir: Frontend
+
+    # Postgres is consumed by the frontend E2E step (backend needs a real DB).
+    # It is declared at the job level, so it also starts for the backend cell;
+    # the backend cell ignores it and uses the embedded PGlite driver instead.
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ${{ secrets.E2E_POSTGRES_PASSWORD }}
+          POSTGRES_DB: travelsplit
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 10s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ---- Node toolchain -----------------------------------------------------
+      - name: Setup Node.js 22 (${{ matrix.app }})
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ matrix.workdir }}/package-lock.json
+
+      - name: Install dependencies (${{ matrix.app }})
+        working-directory: ${{ matrix.workdir }}
+        run: npm ci
+
+      # ---- Static analysis ----------------------------------------------------
+      - name: Lint (${{ matrix.app }})
+        working-directory: ${{ matrix.workdir }}
+        run: npm run lint
+
+      # =========================================================================
+      # Backend-only test stages.
+      # Backend/package.json exposes `npm test` (unit, Jest over src/**/*.spec.ts)
+      # and `npm run test:integration` (Jest-e2e config over test/integration/**).
+      # Both run against PGlite in-process, no external DB required.
+      # =========================================================================
+      - name: Backend unit tests
+        if: matrix.app == 'backend'
+        working-directory: Backend
+        env:
+          DB_USE_PGLITE: 'true'
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: npm test
+
+      - name: Backend integration tests
+        if: matrix.app == 'backend'
+        working-directory: Backend
+        env:
+          DB_USE_PGLITE: 'true'
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: npm run test:integration
+
+      # =========================================================================
+      # Frontend-only unit tests (Vitest + jsdom).
+      # =========================================================================
+      - name: Frontend unit tests
+        if: matrix.app == 'frontend'
+        working-directory: Frontend
+        run: npm run test:unit
+
+      # ---- Build (both apps) --------------------------------------------------
+      # VITE_API_BASE_URL is baked at build time. We target the Playwright
+      # preview setup (frontend -> http://localhost:3000/api).
+      - name: Build (${{ matrix.app }})
+        working-directory: ${{ matrix.workdir }}
+        env:
+          VITE_API_BASE_URL: http://localhost:3000/api
+        run: npm run build
+
+      # =========================================================================
+      # E2E stack bootstrap (frontend cell only):
+      #   1. Install backend deps + build
+      #   2. Run migrations / auto-sync TypeORM schema on Postgres service
+      #   3. Start backend on :3000 in background
+      #   4. Serve the freshly built frontend via `vite preview` on :4173
+      #   5. Install QA deps + Playwright browsers (with OS libs)
+      #   6. Run Playwright with html+list reporters
+      # =========================================================================
+      - name: Setup Node.js 22 for Backend (E2E)
+        if: matrix.app == 'frontend'
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: Backend/package-lock.json
+
+      - name: Install Backend (E2E)
+        if: matrix.app == 'frontend'
+        working-directory: Backend
+        run: npm ci
+
+      - name: Build Backend (E2E)
+        if: matrix.app == 'frontend'
+        working-directory: Backend
+        run: npm run build
+
+      - name: Start Backend in background
+        if: matrix.app == 'frontend'
+        working-directory: Backend
+        env:
+          NODE_ENV: test
+          PORT: '3000'
+          API_PREFIX: api
+          # Allow the preview server (4173) and the dev port (5173) to hit the API.
+          CORS_ORIGINS: http://localhost:4173,http://localhost:5173
+          DB_HOST: localhost
+          DB_PORT: '5432'
+          DB_USERNAME: postgres
+          DB_PASSWORD: ${{ secrets.E2E_POSTGRES_PASSWORD }}
+          DB_NAME: travelsplit
+          DB_LOGGING: 'false'
+          # Let TypeORM create the schema for E2E; safe here, never in prod.
+          DB_SYNCHRONIZE: 'true'
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+          JWT_EXPIRES_IN: '3600'
+        run: |
+          node dist/main &
+          echo $! > "$RUNNER_TEMP/backend.pid"
+          npx --yes wait-on http://localhost:3000/api --timeout 90000
+
+      - name: Start Frontend preview in background
+        if: matrix.app == 'frontend'
+        working-directory: Frontend
+        run: |
+          npx --yes vite preview --host 0.0.0.0 --port 4173 &
+          echo $! > "$RUNNER_TEMP/frontend.pid"
+          npx --yes wait-on http://localhost:4173 --timeout 90000
+
+      - name: Install QA dependencies
+        if: matrix.app == 'frontend'
+        working-directory: qa
+        run: npm ci
+
+      - name: Install Playwright browsers
+        if: matrix.app == 'frontend'
+        working-directory: qa
+        run: npx playwright install --with-deps
+
+      - name: Run Playwright E2E
+        if: matrix.app == 'frontend'
+        working-directory: qa
+        env:
+          PLAYWRIGHT_BASE_URL: http://localhost:4173
+          API_BASE_URL: http://localhost:3000/api
+          # Credentials consumed by qa/tests/e2e/global-setup.ts to mint AUTH_TOKEN.
+          E2E_TEST_EMAIL: ${{ secrets.E2E_TEST_EMAIL }}
+          E2E_TEST_PASSWORD: ${{ secrets.E2E_TEST_PASSWORD }}
+          # Force HTML reporter even though playwright.config.ts defaults to "list".
+          CI: 'true'
+        run: npm run test:e2e -- --reporter=html,list
+
+      - name: Stop background services
+        if: always() && matrix.app == 'frontend'
+        run: |
+          for pidfile in "$RUNNER_TEMP/backend.pid" "$RUNNER_TEMP/frontend.pid"; do
+            if [ -f "$pidfile" ]; then
+              pid="$(cat "$pidfile")"
+              kill "$pid" 2>/dev/null || true
+            fi
+          done
+
+      # =========================================================================
+      # Artifacts
+      # =========================================================================
+
+      # Build outputs are kept only on push to main (not on PRs, not on develop).
+      - name: Upload build artifacts (main pushes only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.app }}-dist-${{ github.sha }}
+          path: ${{ matrix.workdir }}/dist
+          if-no-files-found: warn
+          retention-days: 14
+
+      # Playwright HTML report is always uploaded so failing E2Es are debuggable.
+      - name: Upload Playwright HTML report
+        if: always() && matrix.app == 'frontend'
+        uses: actions/upload-artifact@v4
+        with:
+          name: playwright-report-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            qa/playwright-report
+            qa/test-results
+          if-no-files-found: ignore
+          retention-days: 14
+
+  # ---------------------------------------------------------------------------
+  # Aggregator job for branch protection: fail if ANY matrix cell did not succeed
+  # (including skipped/cancelled). Point "Require status checks to pass" at this
+  # single job name instead of enumerating every matrix cell.
+  # ---------------------------------------------------------------------------
+  ci-success:
+    name: CI success
+    runs-on: ubuntu-latest
+    needs: [build-test]
+    if: always()
+    steps:
+      - name: Verify matrix outcome
+        run: |
+          result="${{ needs.build-test.result }}"
+          echo "build-test aggregated result: $result"
+          if [ "$result" != "success" ]; then
+            echo "::error::One or more matrix jobs did not succeed ($result)."
+            exit 1
+          fi
+          echo "All matrix jobs succeeded."

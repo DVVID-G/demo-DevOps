@@ -1,0 +1,187 @@
+# .github/workflows/security.yml
+# Security pipeline for TravelSplit: dependency audit, secret scanning, SAST and license compliance.
+# All four jobs run in parallel on every PR to main/develop and once a week via cron.
+#
+# Auth model: this workflow uses ONLY the ephemeral GITHUB_TOKEN. No external PATs or secrets required.
+
+name: Security
+
+on:
+  pull_request:
+    branches: [main, develop]
+  # Weekly deep scan. Cron is evaluated in UTC; "09:00 Monday UTC".
+  # If you need local time (e.g. America/Bogota 09:00), shift accordingly -> '0 14 * * 1'.
+  schedule:
+    - cron: '0 9 * * 1'
+  # Allow manual re-runs from the Actions tab.
+  workflow_dispatch:
+
+# Baseline least-privilege token. Individual jobs widen only when strictly required.
+permissions:
+  contents: read
+
+# Avoid stacking redundant runs for the same PR/branch.
+concurrency:
+  group: security-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  # ---------------------------------------------------------------------------
+  # 1) Dependency audit
+  #    npm audit per package (Backend & Frontend) in parallel.
+  #    - low / moderate -> warn-only (|| true)
+  #    - high / critical -> blocks the job (exit non-zero)
+  # ---------------------------------------------------------------------------
+  dependency-audit:
+    name: npm audit (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: backend
+            workdir: Backend
+          - app: frontend
+            workdir: Frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ matrix.workdir }}/package-lock.json
+
+      # --ignore-scripts prevents malicious postinstall hooks from running during the audit.
+      - name: Install dependencies (no scripts)
+        working-directory: ${{ matrix.workdir }}
+        run: npm ci --ignore-scripts
+
+      # Informational pass: surface low/moderate findings without failing the pipeline.
+      - name: npm audit (low/moderate - warn only)
+        working-directory: ${{ matrix.workdir }}
+        run: npm audit --audit-level=low || true
+
+      # Blocking pass: fail the build on high/critical vulnerabilities.
+      - name: npm audit (high/critical - blocking)
+        working-directory: ${{ matrix.workdir }}
+        run: npm audit --audit-level=high
+
+  # ---------------------------------------------------------------------------
+  # 2) Secret scanning
+  #    TruffleHog OSS scan restricted to the current delta:
+  #      - pull_request -> base.sha .. head.sha
+  #      - schedule     -> full repo (no commit range available)
+  # ---------------------------------------------------------------------------
+  secret-scanning:
+    name: TruffleHog secret scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      # fetch-depth: 0 is required so TruffleHog can resolve the base..head range.
+      - name: Checkout full history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: TruffleHog (PR delta scan)
+        if: github.event_name == 'pull_request'
+        uses: trufflesecurity/trufflehog@v3
+        with:
+          path: ./
+          base: ${{ github.event.pull_request.base.sha }}
+          head: ${{ github.event.pull_request.head.sha }}
+          # Only report credentials that TruffleHog can actively verify - reduces noise.
+          extra_args: --only-verified
+
+      - name: TruffleHog (scheduled full-repo scan)
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        uses: trufflesecurity/trufflehog@v3
+        with:
+          path: ./
+          extra_args: --only-verified
+
+  # ---------------------------------------------------------------------------
+  # 3) SAST (Semgrep)
+  #    Ruleset: p/typescript. Only ERROR-severity findings fail the job.
+  #    SARIF output is uploaded to the GitHub Security tab (Code scanning alerts).
+  # ---------------------------------------------------------------------------
+  sast:
+    name: Semgrep SAST
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      # Required so github/codeql-action/upload-sarif can post findings to Security tab.
+      security-events: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep (p/typescript)
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: p/typescript
+          # Emit semgrep.sarif for the upload step below.
+          generateSarif: '1'
+        env:
+          # Gate: only ERROR-level findings fail the job; WARNING/INFO are reported only.
+          SEMGREP_SEVERITY: ERROR
+          # No Semgrep App token -> the action runs entirely offline with the chosen ruleset.
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # Always attempt to publish the SARIF, even if Semgrep exited non-zero,
+      # so reviewers can inspect findings in the GitHub Security tab.
+      - name: Upload SARIF to GitHub Security
+        if: always()
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+  # ---------------------------------------------------------------------------
+  # 4) License compliance
+  #    license-checker against an explicit SPDX whitelist, per package, in parallel.
+  #    Any non-whitelisted license fails the job.
+  # ---------------------------------------------------------------------------
+  license-check:
+    name: license-checker (${{ matrix.app }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - app: backend
+            workdir: Backend
+          - app: frontend
+            workdir: Frontend
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+          cache-dependency-path: ${{ matrix.workdir }}/package-lock.json
+
+      - name: Install dependencies (no scripts)
+        working-directory: ${{ matrix.workdir }}
+        run: npm ci --ignore-scripts
+
+      # --onlyAllow uses ';' as separator and fails the process on any violation.
+      # --excludePrivatePackages skips internal/private workspace packages (private: true).
+      - name: Verify dependency licenses
+        working-directory: ${{ matrix.workdir }}
+        run: |
+          npx --yes license-checker \
+            --onlyAllow "MIT;ISC;Apache-2.0;BSD-2-Clause;BSD-3-Clause" \
+            --excludePrivatePackages \
+            --summary

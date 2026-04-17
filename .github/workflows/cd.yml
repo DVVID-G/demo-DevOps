@@ -1,0 +1,201 @@
+# .github/workflows/cd.yml
+# Continuous delivery: build & publish the TravelSplit single-image to GHCR, then smoke-test it.
+# Triggered only after the "CI" workflow succeeds on main, or on-demand from the Actions tab.
+
+name: CD
+
+on:
+  # Fires when the workflow named exactly "CI" completes. We still need to verify
+  # the conclusion inside the job because workflow_run also fires on failures.
+  workflow_run:
+    workflows: ["CI"]
+    types: [completed]
+    branches: [main]
+  # Manual re-run (useful for rollbacks or re-publishing latest).
+  workflow_dispatch:
+
+# Least-privilege surface: read the repo, write to GHCR packages.
+permissions:
+  contents: read
+  packages: write
+
+# Do not cancel a deploy already in flight; queue new ones instead.
+concurrency:
+  group: cd-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-deploy:
+    name: Build, push and smoke test image
+    runs-on: ubuntu-latest
+
+    # Gate: run only if the triggering CI succeeded, or if this was launched manually.
+    if: >
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success')
+
+    steps:
+      # ---------------------------------------------------------------------
+      # 1. Checkout the exact commit that CI validated (not main's HEAD),
+      #    so that the image we publish matches the tests that just passed.
+      # ---------------------------------------------------------------------
+      - name: Checkout source at CI commit
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+
+      # ---------------------------------------------------------------------
+      # 2. MANDATORY: compute a lowercase IMAGE_NAME before ANY docker tag
+      #    is built. GHCR rejects uppercase characters in image paths, and
+      #    github.repository may contain them (e.g. "Org/Repo").
+      #    Every subsequent step must reference ${{ env.IMAGE_NAME }}.
+      # ---------------------------------------------------------------------
+      - name: Normalize IMAGE_NAME (lowercase, mandatory)
+        run: |
+          echo "IMAGE_NAME=ghcr.io/$(echo '${{ github.repository }}' | tr '[:upper:]' '[:lower:]')" >> $GITHUB_ENV
+
+      # Short SHA used both as a Docker tag and in the smoke test / summary.
+      - name: Compute short SHA
+        id: sha
+        run: |
+          full_sha='${{ github.event.workflow_run.head_sha || github.sha }}'
+          echo "short=$(echo "$full_sha" | cut -c1-7)" >> $GITHUB_OUTPUT
+          echo "full=$full_sha" >> $GITHUB_OUTPUT
+
+      # ---------------------------------------------------------------------
+      # 3. Buildx + GHCR login (GITHUB_TOKEN only, no external secrets).
+      # ---------------------------------------------------------------------
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # ---------------------------------------------------------------------
+      # 4. Derive Docker tags + OCI labels. We publish two tags:
+      #      - ghcr.io/<repo>:sha-<7chars>     (immutable, always pushed)
+      #      - ghcr.io/<repo>:latest           (mutable, only from default branch)
+      # ---------------------------------------------------------------------
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.IMAGE_NAME }}
+          tags: |
+            type=sha,format=short
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      # ---------------------------------------------------------------------
+      # 5. Build the single-image Dockerfile (backend serves the Vite bundle)
+      #    and push all tags. GHA-backed cache keeps rebuilds fast.
+      # ---------------------------------------------------------------------
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ./Dockerfile.single
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+          provenance: false
+
+      # ---------------------------------------------------------------------
+      # 6. Smoke test: pull the image we just pushed and verify /api/health.
+      # ---------------------------------------------------------------------
+      - name: Pull image from GHCR
+        run: docker pull ${{ env.IMAGE_NAME }}:sha-${{ steps.sha.outputs.short }}
+
+      - name: Start smoke-test container (app-smoke)
+        run: |
+          docker run -d --name app-smoke \
+            -p 3000:3000 \
+            -e NODE_ENV=production \
+            -e DATABASE_URL=postgresql://dummy:dummy@localhost:5432/dummy \
+            -e JWT_SECRET=dummy \
+            ${{ env.IMAGE_NAME }}:sha-${{ steps.sha.outputs.short }}
+
+      - name: Wait for /api/health (10 retries x 3s)
+        id: smoke
+        run: |
+          set +e
+          passed="false"
+          for attempt in $(seq 1 10); do
+            echo "Smoke attempt $attempt/10 ..."
+            if curl -fsS --max-time 2 http://localhost:3000/api/health; then
+              echo
+              echo "Health endpoint responded on attempt $attempt."
+              passed="true"
+              break
+            fi
+            sleep 3
+          done
+
+          echo "passed=$passed" >> "$GITHUB_OUTPUT"
+
+          if [ "$passed" != "true" ]; then
+            echo "::error title=Smoke test failed::/api/health did not respond after 10 attempts."
+            echo "---- docker logs app-smoke ----"
+            docker logs app-smoke || true
+            echo "---- docker inspect (state) ----"
+            docker inspect --format '{{json .State}}' app-smoke || true
+            exit 1
+          fi
+
+      # ---------------------------------------------------------------------
+      # 7. Cleanup always: remove the smoke container even if earlier steps
+      #    failed, so the runner is clean for subsequent jobs/reruns.
+      # ---------------------------------------------------------------------
+      - name: Stop and remove smoke container
+        if: always()
+        run: |
+          docker stop app-smoke || true
+          docker rm app-smoke || true
+
+      # ---------------------------------------------------------------------
+      # 8. Rich job summary in GitHub's UI, rendered whether the job
+      #    succeeded or failed. Includes image, tags, smoke result and
+      #    a ready-to-copy `docker pull` command.
+      # ---------------------------------------------------------------------
+      - name: Write deployment summary
+        if: always()
+        run: |
+          {
+            echo "# CD - TravelSplit image publication"
+            echo ""
+            echo "| Field | Value |"
+            echo "| --- | --- |"
+            echo "| Image | \`${{ env.IMAGE_NAME }}\` |"
+            echo "| Commit | \`${{ steps.sha.outputs.full }}\` |"
+            echo "| Short SHA | \`${{ steps.sha.outputs.short }}\` |"
+            echo "| Triggered by | \`${{ github.event_name }}\` |"
+            if [ "${{ steps.smoke.outputs.passed }}" = "true" ]; then
+              echo "| Smoke test | PASSED (/api/health responded) |"
+            else
+              echo "| Smoke test | FAILED (see job logs for details) |"
+            fi
+            echo ""
+            echo "## Tags published"
+            echo ""
+            echo '```'
+            echo "${{ steps.meta.outputs.tags }}"
+            echo '```'
+            echo ""
+            echo "## Pull command"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${{ env.IMAGE_NAME }}:sha-${{ steps.sha.outputs.short }}"
+            echo '```'
+            echo ""
+            echo "Or the mutable tag (only from default branch):"
+            echo ""
+            echo '```bash'
+            echo "docker pull ${{ env.IMAGE_NAME }}:latest"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
